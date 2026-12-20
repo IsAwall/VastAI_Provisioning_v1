@@ -34,6 +34,9 @@
 #   ACCEL_PDD_NODEPACK=0         Jalen-Brunson PDD pack + original file (A/B only)
 #
 #   WANT_CONTEXT_LOOP=0          ethanfel Context-Loop pack (fl2va extension tool)
+#   WANT_LATENT_GUIDE=1          Add Guide for MiniMax H3 (Latent): continuation
+#                                guide sliced from the previous clip's latent,
+#                                no VAE round trip                    (default 1)
 #   WANT_SEEDVR2=1               fetch SeedVR2 restore weights (+15 GB)
 #   PURGE_LEGACY_SEEDVR2=1       delete the old third-party SeedVR2 pack + weights
 #   FIX_FLASH_ATTN=0             skip the half-installed flash-attn guard
@@ -93,10 +96,11 @@ FUSION_STEPS="${FUSION_STEPS:-8}"
 ACCEL_PDD="${ACCEL_PDD:-0}"
 ACCEL_PDD_NODEPACK="${ACCEL_PDD_NODEPACK:-0}"
 WANT_CONTEXT_LOOP="${WANT_CONTEXT_LOOP:-0}"
+WANT_LATENT_GUIDE="${WANT_LATENT_GUIDE:-1}"
 WANT_SEEDVR2="${WANT_SEEDVR2:-0}"
 echo "[provisioning] comfy_update=${COMFY_UPDATE} track=${COMFY_TRACK} pin=${COMFY_PIN:-<none>} node_update=${NODE_UPDATE}"
 echo "[provisioning] diff=${DIFF_VARIANT} te=${TE_VARIANT} lightx2v=${ACCEL_LIGHTX2V} lightx2v_ab=${ACCEL_LIGHTX2V_AB} fusion=${ACCEL_FUSION}/${FUSION_STEPS} pdd=${ACCEL_PDD} pdd_nodepack=${ACCEL_PDD_NODEPACK}"
-echo "[provisioning] context_loop=${WANT_CONTEXT_LOOP} seedvr2=${WANT_SEEDVR2} force_deps=${FORCE_DEPS} restart=${RESTART_COMFY_ON_UPDATE} force_reset=${GIT_FORCE_RESET:-0}"
+echo "[provisioning] context_loop=${WANT_CONTEXT_LOOP} latent_guide=${WANT_LATENT_GUIDE} seedvr2=${WANT_SEEDVR2} force_deps=${FORCE_DEPS} restart=${RESTART_COMFY_ON_UPDATE} force_reset=${GIT_FORCE_RESET:-0}"
 
 [[ -f /opt/ai-dock/etc/environment.sh ]] && source /opt/ai-dock/etc/environment.sh
 [[ -f /opt/ai-dock/bin/venv-set.sh    ]] && source /opt/ai-dock/bin/venv-set.sh comfyui
@@ -511,6 +515,10 @@ NODES=(
 )
 [[ "$WANT_CONTEXT_LOOP"  == "1" ]] && NODES+=( "https://github.com/ethanfel/ComfyUI-MiniMaxH3-Contex-Loop" )
 [[ "$ACCEL_PDD_NODEPACK" == "1" ]] && NODES+=( "https://github.com/Jalen-Brunson/ComfyUI-MiniMax-H3-PDD-Acc" )
+# Latent continuation guide. Depends on core's minimax_keyframes format; the
+# node self-checks at startup and refuses to register if core changed it.
+LG_NAME="H3-Context-Guide-Latent"
+[[ "$WANT_LATENT_GUIDE"  == "1" ]] && NODES+=( "https://github.com/IsAwall/${LG_NAME}" )
 
 node_dir_name() {
     local spec="$1" url
@@ -560,6 +568,39 @@ install_node() {
 echo "=================== CUSTOM NODES ==================="
 mkdir -p "$NODES_DIR"
 for n in "${NODES[@]}"; do install_node "$n"; done
+
+# Latent Add Guide pre-flight: the node's own self-check, run against core the
+# way the node runs it at startup. FAIL = the node will not register.
+if [[ "$WANT_LATENT_GUIDE" == "1" && -f "${NODES_DIR}/${LG_NAME}/__init__.py" ]]; then
+    echo "=================== LATENT GUIDE PRE-FLIGHT ==================="
+    out="$(cd "$COMFY" && LG_INIT="${NODES_DIR}/${LG_NAME}/__init__.py" timeout 300 "$PY" - 2>&1 <<'PYEOF'
+import importlib.util, os, sys
+sys.path.insert(0, os.getcwd())
+try:
+    import comfy.model_base, comfy.ldm.minimax.model  # noqa: F401  (environment, not the contract)
+    spec = importlib.util.spec_from_file_location("h3_latent_guide", os.environ["LG_INIT"])
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+except Exception as e:
+    print("LG_SKIP: %s: %s" % (type(e).__name__, e)); sys.exit(0)
+try:
+    problem = m._self_check()
+except Exception as e:
+    problem = "%s: %s" % (type(e).__name__, e)
+print("LG_FAIL: %s" % problem if problem else "LG_PASS")
+PYEOF
+)"
+    if grep -q '^LG_PASS' <<< "$out"; then
+        echo "[lg] self-check: PASS -- guides land where the node puts them"
+    elif grep -q '^LG_FAIL' <<< "$out"; then
+        echo "[lg] !!! self-check: FAIL -- the node will NOT register on this core:"
+        grep '^LG_FAIL' <<< "$out" | sed 's/^LG_FAIL: /[lg] !!!   /'
+        echo "[lg] !!! COMFY_PIN to the last good core, or update the node."
+    else
+        echo "[lg] self-check could not run outside ComfyUI (the node still checks at startup):"
+        { grep '^LG_SKIP' <<< "$out" || tail -3 <<< "$out"; } | sed 's/^LG_SKIP: //; s/^/[lg]   /'
+    fi
+fi
 
 # Packs switched off here but left on disk still load at startup. Say so;
 # never delete them (a shared TI2V volume may rely on them).
@@ -1236,6 +1277,16 @@ cat <<'NOTES'
   Fill the audio fields even for muted output (joint AV attention).
   fl2va LoRAs on ref2va: blur, jitter, identity blending (adaLN mismatch).
   Same failure across three seeds = schema bug, not variance.
+
+=================== CONTINUATION -- Add Guide for MiniMax H3 (Latent) ===================
+  replaces      Add Guide + Get Image from Batch + Trim Audio Duration
+  context       previous clip's SAMPLER OUTPUT latent (not VAE Decode). Same W x H.
+  guide_frames  73 (3.04 s). Snaps down to 17k+5. frame_idx 0. include_audio on.
+  mapping       new frame k == previous frame (prev_frames - guide_frames) + k
+  core Add Guide crops an image batch FROM THE FRONT to 17k+5: a 72-frame tail
+  anchors only its first 56 frames; the previous clip's last 16 are unguided.
+  startup       console "[H3 Latent Guide] self-check passed"; NOT REGISTERED =
+                core changed the guide format (see the [lg] pre-flight line).
 
 =================== RESTORE -- native SeedVR2 (WANT_SEEDVR2=1) ===================
   VAEDecode (H3) -> [VRAM flush] -> Resize lanczos -> Pre-Process SeedVR2 Input
